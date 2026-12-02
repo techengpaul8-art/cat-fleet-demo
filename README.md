@@ -29,6 +29,16 @@ machines.csv ──> S3 raw/ ──(S3 PUT trigger, prefix raw/, suffix .csv)─
 
 `{'rows_in': 9, 'rows_loaded': 5, 'rows_rejected': 3, 'alerts': 5}`
 
+## Proof it runs on AWS
+
+**S3 bucket:** Lambda created `processed/` and `rejects/` after `machines.csv` landed in `raw/`
+
+![S3 bucket folders](screenshots/2-s3-folders.png)
+
+**CloudWatch run log:** `rows_in: 9, rows_loaded: 5, rows_rejected: 3`
+
+![CloudWatch run log](screenshots/3-cloudwatch-run.png)
+
 ## Project structure
 
 ```
