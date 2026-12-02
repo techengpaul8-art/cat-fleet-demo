@@ -1,96 +1,113 @@
-"""
-Cat Fleet Health Pipeline (Helios-style demo) - lite version
+# Cat fleet health pipeline
+#
+# Reads daily machine readings, cleans them, adds dealer and oil sample info,
+# flags machines that need attention, and writes the results.
+#
+# Runs two ways:
+#   - on AWS Lambda when a CSV lands in s3://<bucket>/raw/
+#   - on my laptop:  python src/lambda_function.py
+#
+# Thresholds are demo values, not official Caterpillar limits.
 
-S3 raw/machines.csv  --trigger-->  Lambda (Pandas)
-   + reference/dealers.csv      (dealer master)
-   + reference/oil_samples.csv  (oil sample lab results)
--> processed/fleet_health.csv, processed/fleet_summary.csv, rejects/rejected_rows.csv
-
-Also runs locally:  python src/lambda_function.py   (reads data/, writes output/)
-
-NOTE: wear-metal and idle thresholds below are demo values, not official Cat limits.
-"""
 import io
 from pathlib import Path
 
 import pandas as pd
 
-CO2_KG_PER_GAL_DIESEL = 10.18   # EPA estimate for burning 1 gallon of diesel
+CO2_PER_GALLON = 10.18  # kg of CO2 per gallon of diesel (EPA)
 
 
-def health_status(row):
-    """Business rules -> one status per machine (worst condition wins)."""
-    if row["iron_ppm"] > 100 or row["silicon_ppm"] > 25:
-        return "CRITICAL"          # wear metals / dirt in oil
-    if row["engine_hours"] > 1000 or row["copper_ppm"] > 40:
-        return "SERVICE_DUE"
-    if row["idle_pct"] > 0.40:
-        return "HIGH_IDLE"         # wasting fuel, extra CO2
-    return "OK"
-
-
-def process(machines, dealers, oil):
-    """All the Pandas logic. Returns (fleet, summary, rejects)."""
-    # 1. Remove duplicate readings (same machine, same day)
-    # .copy() -> work on an independent DataFrame (avoids SettingWithCopyWarning)
+# ---------- 1. CLEAN ----------
+def clean(machines):
+    # same machine + same day sent twice -> keep one
     machines = machines.drop_duplicates(subset=["serial", "reading_ts"]).copy()
 
-    # 2. Missing values: fuel -> median for that model (a haul truck burns far more than an excavator)
-    machines["fuel_gal"] = machines["fuel_gal"].fillna(
-        machines.groupby("model")["fuel_gal"].transform("median")
-    )
+    # missing fuel -> use the median for that model
+    # (a 797F haul truck burns far more than an excavator, so no overall average)
+    model_median = machines.groupby("model")["fuel_gal"].transform("median")
+    machines["fuel_gal"] = machines["fuel_gal"].fillna(model_median)
     machines["idle_hours"] = machines["idle_hours"].fillna(0)
 
-    # 3. Validate physical rules
-    valid_mask = (
-        (machines["run_hours"].between(0, 24))
+    # rows that can't be true go to rejects instead of being deleted
+    good = (
+        machines["run_hours"].between(0, 24)
         & (machines["idle_hours"] >= 0)
         & (machines["idle_hours"] <= machines["run_hours"])
         & (machines["fuel_gal"] >= 0)
     )
-    invalid = machines[~valid_mask].assign(reject_reason="FAILED_VALIDATION")
-    valid = machines[valid_mask]
+    bad_rows = machines[~good].copy()
+    bad_rows["reject_reason"] = "FAILED_VALIDATION"
 
-    # 4. LEFT join dealer master -> catch orphans instead of silently dropping them
-    merged = pd.merge(valid, dealers, on="dealer_id", how="left")
-    orphans = merged[merged["dealer_name"].isna()].assign(reject_reason="UNKNOWN_DEALER")
-    fleet = merged[merged["dealer_name"].notna()].copy()
-
-    # 5. Latest oil sample per machine, then LEFT join
-    latest_oil = oil.sort_values("sample_date").drop_duplicates(subset="serial", keep="last")
-    fleet = pd.merge(fleet, latest_oil, on="serial", how="left")
-    metals = ["iron_ppm", "copper_ppm", "silicon_ppm"]
-    fleet[metals] = fleet[metals].fillna(0)
-
-    # 6. Derived metrics (vectorized)
-    fleet["idle_pct"] = (fleet["idle_hours"] / fleet["run_hours"]).fillna(0).round(3)
-    fleet["co2_kg"] = (fleet["fuel_gal"] * CO2_KG_PER_GAL_DIESEL).round(1)
-    fleet["idle_fuel_gal"] = (fleet["fuel_gal"] * fleet["idle_pct"]).round(1)
-
-    # 7. Health rule uses several columns -> apply row-wise
-    fleet["health_status"] = fleet.apply(health_status, axis=1)
-
-    # 8. Fleet summary per dealer
-    summary = (
-        fleet.groupby(["dealer_name", "region"])
-             .agg(machines=("serial", "nunique"),
-                  fuel_gal=("fuel_gal", "sum"),
-                  idle_fuel_gal=("idle_fuel_gal", "sum"),
-                  co2_kg=("co2_kg", "sum"),
-                  critical=("health_status", lambda s: (s == "CRITICAL").sum()))
-             .reset_index()
-             .round(1)
-    )
-
-    rejects = pd.concat([invalid, orphans])
-    return fleet, summary, rejects
+    return machines[good], bad_rows
 
 
-def print_report(rows_in, fleet, summary, rejects):
+# ---------- 2. ENRICH ----------
+def enrich(machines, dealers, oil):
+    # left join: machines with an unknown dealer stay, so we can catch them
+    # (an inner join would drop them without telling anyone)
+    df = machines.merge(dealers, on="dealer_id", how="left")
+    no_dealer = df[df["dealer_name"].isna()].copy()
+    no_dealer["reject_reason"] = "UNKNOWN_DEALER"
+    df = df[df["dealer_name"].notna()]
+
+    # keep only the newest oil sample for each machine
+    latest_oil = oil.sort_values("sample_date").drop_duplicates("serial", keep="last")
+    df = df.merge(latest_oil, on="serial", how="left")
+    for col in ["iron_ppm", "copper_ppm", "silicon_ppm"]:
+        df[col] = df[col].fillna(0)
+
+    return df, no_dealer
+
+
+# ---------- 3. ANALYZE ----------
+def get_status(row):
+    # checked in order, so the worst problem wins
+    if row["iron_ppm"] > 100 or row["silicon_ppm"] > 25:
+        return "CRITICAL"       # engine wear or dirt in the oil
+    if row["engine_hours"] > 1000 or row["copper_ppm"] > 40:
+        return "SERVICE_DUE"
+    if row["idle_pct"] > 0.40:
+        return "HIGH_IDLE"      # burning fuel while doing nothing
+    return "OK"
+
+
+def analyze(df):
+    # whole-column math, no loops
+    df["idle_pct"] = (df["idle_hours"] / df["run_hours"]).fillna(0).round(3)
+    df["co2_kg"] = (df["fuel_gal"] * CO2_PER_GALLON).round(1)
+    df["idle_fuel_gal"] = (df["fuel_gal"] * df["idle_pct"]).round(1)
+
+    # status needs several columns, so go row by row
+    df["health_status"] = df.apply(get_status, axis=1)
+
+    # one line per dealer
+    summary = df.groupby(["dealer_name", "region"]).agg(
+        machines=("serial", "nunique"),
+        fuel_gal=("fuel_gal", "sum"),
+        idle_fuel_gal=("idle_fuel_gal", "sum"),
+        co2_kg=("co2_kg", "sum"),
+        critical=("health_status", lambda s: (s == "CRITICAL").sum()),
+    ).reset_index().round(1)
+
+    return df, summary
+
+
+# ---------- run all three steps ----------
+def run_pipeline(machines, dealers, oil):
+    rows_in = len(machines)
+
+    machines, bad_rows = clean(machines)
+    fleet, no_dealer = enrich(machines, dealers, oil)
+    fleet, summary = analyze(fleet)
+    rejects = pd.concat([bad_rows, no_dealer])
+
+    alerts = fleet[fleet["health_status"] != "OK"]
     print(summary.to_string(index=False))
-    alerts = fleet[fleet["health_status"] != "OK"][["serial", "model", "dealer_name", "health_status"]]
-    print("\nALERTS:\n" + alerts.to_string(index=False))
-    print("\nREJECTS:\n" + rejects[["serial", "reject_reason"]].to_string(index=False))
+    print("\nALERTS:")
+    print(alerts[["serial", "model", "dealer_name", "health_status"]].to_string(index=False))
+    print("\nREJECTS:")
+    print(rejects[["serial", "reject_reason"]].to_string(index=False))
+
     result = {
         "rows_in": rows_in,
         "rows_loaded": len(fleet),
@@ -98,52 +115,50 @@ def print_report(rows_in, fleet, summary, rejects):
         "alerts": len(alerts),
     }
     print(result)
+    return fleet, summary, rejects, result
+
+
+# ---------- AWS Lambda ----------
+def lambda_handler(event, context):
+    import boto3  # built into Lambda
+    s3 = boto3.client("s3")
+
+    bucket = event["Records"][0]["s3"]["bucket"]["name"]
+    key = event["Records"][0]["s3"]["object"]["key"]  # e.g. raw/machines.csv
+
+    def read(path):
+        body = s3.get_object(Bucket=bucket, Key=path)["Body"].read()
+        return pd.read_csv(io.BytesIO(body))
+
+    def save(df, path):
+        s3.put_object(Bucket=bucket, Key=path, Body=df.to_csv(index=False))
+
+    fleet, summary, rejects, result = run_pipeline(
+        read(key),
+        read("reference/dealers.csv"),
+        read("reference/oil_samples.csv"),
+    )
+
+    save(fleet, "processed/fleet_health.csv")
+    save(summary, "processed/fleet_summary.csv")
+    save(rejects, "rejects/rejected_rows.csv")
     return result
 
 
-# ---------------- AWS Lambda ----------------
-def lambda_handler(event, context):
-    import boto3                      # available in Lambda by default
-    s3 = boto3.client("s3")
-
-    def read_csv(bucket, key):
-        obj = s3.get_object(Bucket=bucket, Key=key)
-        return pd.read_csv(io.BytesIO(obj["Body"].read()))
-
-    def write_csv(df, bucket, key):
-        buf = io.StringIO()
-        df.to_csv(buf, index=False)
-        s3.put_object(Bucket=bucket, Key=key, Body=buf.getvalue())
-
-    bucket = event["Records"][0]["s3"]["bucket"]["name"]
-    key = event["Records"][0]["s3"]["object"]["key"]          # raw/machines.csv
-
-    machines = read_csv(bucket, key)
-    dealers = read_csv(bucket, "reference/dealers.csv")
-    oil = read_csv(bucket, "reference/oil_samples.csv")
-
-    fleet, summary, rejects = process(machines, dealers, oil)
-
-    write_csv(fleet, bucket, "processed/fleet_health.csv")
-    write_csv(summary, bucket, "processed/fleet_summary.csv")
-    write_csv(rejects, bucket, "rejects/rejected_rows.csv")
-
-    return print_report(len(machines), fleet, summary, rejects)
-
-
-# ---------------- Local run ----------------
+# ---------- run on my laptop ----------
 if __name__ == "__main__":
-    ROOT = Path(__file__).resolve().parent.parent      # project root
-    DATA, OUT = ROOT / "data", ROOT / "output"
-    OUT.mkdir(exist_ok=True)
+    project = Path(__file__).resolve().parent.parent
+    data = project / "data"
+    out = project / "output"
+    out.mkdir(exist_ok=True)
 
-    machines = pd.read_csv(DATA / "machines.csv")
-    dealers = pd.read_csv(DATA / "dealers.csv")
-    oil = pd.read_csv(DATA / "oil_samples.csv")
-    fleet, summary, rejects = process(machines, dealers, oil)
-    print_report(len(machines), fleet, summary, rejects)
+    fleet, summary, rejects, result = run_pipeline(
+        pd.read_csv(data / "machines.csv"),
+        pd.read_csv(data / "dealers.csv"),
+        pd.read_csv(data / "oil_samples.csv"),
+    )
 
-    fleet.to_csv(OUT / "fleet_health.csv", index=False)
-    summary.to_csv(OUT / "fleet_summary.csv", index=False)
-    rejects.to_csv(OUT / "rejected_rows.csv", index=False)
-    print(f"\nOutput written to {OUT}")
+    fleet.to_csv(out / "fleet_health.csv", index=False)
+    summary.to_csv(out / "fleet_summary.csv", index=False)
+    rejects.to_csv(out / "rejected_rows.csv", index=False)
+    print(f"\nSaved results to {out}")
